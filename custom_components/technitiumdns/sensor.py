@@ -11,7 +11,7 @@ from homeassistant.helpers.update_coordinator import (
 )
 from homeassistant.helpers.entity import DeviceInfo, EntityCategory
 from homeassistant.exceptions import ConfigEntryNotReady
-from technitiumdns import TransportError
+from technitiumdns import TechnitiumError
 
 from .const import (
     DOMAIN,
@@ -26,6 +26,7 @@ _LOGGER = logging.getLogger(__name__)
 
 SCAN_INTERVAL = timedelta(minutes=1)
 UPDATE_CHECK_INTERVAL = timedelta(hours=1)
+UPDATE_CHECK_RETRY_INTERVAL = timedelta(minutes=15)
 
 async def _create_device_sensors(leases, dhcp_coordinator, server_name, entry_id):
     """Create diagnostic sensors for a list of device leases."""
@@ -80,7 +81,11 @@ async def async_setup_entry(hass, entry, async_add_entities):
             CONF_STATS_UPDATE_INTERVAL, DEFAULT_STATS_UPDATE_INTERVAL
         )
         coordinator = TechnitiumDNSCoordinator(
-            hass, api, stats_duration, update_interval=update_interval
+            hass,
+            api,
+            stats_duration,
+            update_interval=update_interval,
+            config_entry=entry,
         )
         await coordinator.async_config_entry_first_refresh()
 
@@ -127,7 +132,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
             _LOGGER.info("DHCP coordinator not available yet, only creating main DNS sensors")
 
         _LOGGER.info("Total sensors to register: %d", len(sensors))
-        async_add_entities(sensors, True)
+        async_add_entities(sensors)
         _LOGGER.info("All sensors registered successfully with Home Assistant")
 
         # Set up dynamic sensor creation if DHCP coordinator is available
@@ -162,18 +167,83 @@ async def async_unload_entry(hass, entry):
 class TechnitiumDNSCoordinator(DataUpdateCoordinator):
     """Class to manage fetching TechnitiumDNS data."""
 
-    def __init__(self, hass, api, stats_duration, update_interval=60):
+    def __init__(self, hass, api, stats_duration, update_interval=60, config_entry=None):
         """Initialize."""
         self.api = api
         self.stats_duration = stats_duration
+        self._config_entry = config_entry
         self._last_update_check = None
+        self._next_update_check = None
         self._cached_update_info = None
+        self._update_check_task = None
         super().__init__(
             hass,
             _LOGGER,
             name=DOMAIN,
             update_interval=timedelta(seconds=update_interval),
         )
+
+    def _schedule_update_check(self) -> None:
+        """Schedule a background update check without blocking stats polling."""
+        if self._update_check_task is not None and not self._update_check_task.done():
+            return
+
+        entry = self._config_entry or getattr(self, "config_entry", None)
+        if entry is not None and hasattr(entry, "async_create_background_task"):
+            task = entry.async_create_background_task(
+                self.hass,
+                self._async_check_for_update(),
+                name=f"{DOMAIN}_update_check",
+            )
+        else:
+            task = self.hass.async_create_background_task(
+                self._async_check_for_update(),
+                name=f"{DOMAIN}_update_check",
+            )
+
+        if not task.done():
+            self._update_check_task = task
+            task.add_done_callback(self._clear_update_check_task)
+
+    def _clear_update_check_task(self, task: asyncio.Task) -> None:
+        """Clear the tracked background update check task once finished."""
+        if self._update_check_task is task:
+            self._update_check_task = None
+
+    async def _async_check_for_update(self) -> None:
+        """Check for TechnitiumDNS server updates in the background."""
+        _LOGGER.debug("Checking for updates (hourly check)")
+        try:
+            update_result = await self.api.user.check_for_update()
+        except (TechnitiumError, TimeoutError) as update_err:
+            self._next_update_check = dt_util.utcnow() + UPDATE_CHECK_RETRY_INTERVAL
+            _LOGGER.warning(
+                "Failed to check for updates: %s, using cached data",
+                update_err,
+            )
+            return
+        except Exception as update_err:  # pylint: disable=broad-except
+            self._next_update_check = dt_util.utcnow() + UPDATE_CHECK_RETRY_INTERVAL
+            _LOGGER.warning(
+                "Unexpected error checking for updates: %s, using cached data",
+                update_err,
+                exc_info=True,
+            )
+            return
+
+        now = dt_util.utcnow()
+        self._cached_update_info = update_result
+        self._last_update_check = now
+        self._next_update_check = now + UPDATE_CHECK_INTERVAL
+        _LOGGER.debug("Update check completed, cached for next hour")
+
+        if (
+            self.data is not None
+            and self.data.get("update_available") != update_result.update_available
+        ):
+            self.async_set_updated_data(
+                {**self.data, "update_available": update_result.update_available}
+            )
 
     async def _async_update_data(self):
         """Update data via library."""
@@ -183,26 +253,16 @@ class TechnitiumDNSCoordinator(DataUpdateCoordinator):
 
             current_time = dt_util.utcnow()
             should_check_updates = (
-                self._last_update_check is None
-                or current_time - self._last_update_check >= UPDATE_CHECK_INTERVAL
+                self._next_update_check is None
+                or current_time >= self._next_update_check
             )
 
-            update_result = self._cached_update_info
             if should_check_updates:
-                _LOGGER.debug("Checking for updates (hourly check)")
-                try:
-                    update_result = await self.api.user.check_for_update()
-                    self._cached_update_info = update_result
-                    self._last_update_check = current_time
-                    _LOGGER.debug("Update check completed, cached for next hour")
-                except (TransportError, asyncio.TimeoutError) as update_err:
-                    _LOGGER.warning(
-                        "Failed to check for updates: %s, using cached data",
-                        update_err,
-                    )
+                self._schedule_update_check()
             else:
                 _LOGGER.debug("Using cached update info")
 
+            update_result = self._cached_update_info
             if update_result is None:
                 update_available = DEFAULT_UPDATE_INFO["response"]["updateAvailable"]
             else:
